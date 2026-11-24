@@ -86,7 +86,7 @@
   "coord_join_window_ms": {
     "description": "多 Bot 汇聚窗口（毫秒）",
     "type": "int",
-    "default": 600,
+    "default": 1500,
     "hint": "等待同群其他 Bot 加入协调选举的窗口时长。"
   },
   "coord_wait_timeout_ms": {

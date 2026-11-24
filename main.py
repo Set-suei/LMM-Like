@@ -87,8 +87,8 @@ class QQLikePlugin(Star):
         super().__init__(context)
         self.context = context
         self.config = config or {}
-        self._user_last_triggered: dict[str, float] = {}
-        self._in_flight_users: set[str] = set()
+        self._user_last_triggered: dict[tuple[str, str], float] = {}
+        self._in_flight_users: set[tuple[str, str]] = set()
         self._pending_like_challenges: dict[tuple[str, str], dict[str, Any]] = {}
         self._group_member_cache: dict[str, tuple[float, set[str]]] = {}
         self._self_name_cache: dict[str, str] = {}
@@ -1155,6 +1155,13 @@ class QQLikePlugin(Star):
         event._qq_like_claimed = True
         return False
 
+    @staticmethod
+    def _cooldown_key(event: AstrMessageEvent, sender_id: str) -> tuple[str, str]:
+        """Isolate cooldown and in-flight locks per group or private chat."""
+        group_id = str(event.get_group_id() or "").strip()
+        scope = f"g:{group_id}" if group_id else "private"
+        return (scope, sender_id)
+
     # ─── Unified Execution Pipeline (Direct Unconditional Flow) ────────
     async def _handle_like_flow(
         self, event: AstrMessageEvent, coord_ctx: dict[str, Any] | None = None
@@ -1164,26 +1171,28 @@ class QQLikePlugin(Star):
         if not sender_id_str:
             return
 
+        cd_key = self._cooldown_key(event, sender_id_str)
         now = time.time()
         cd = max(1, int(self._cfg("cooldown_seconds", 10)))
-        last_time = self._user_last_triggered.get(sender_id_str, 0.0)
+        last_time = self._user_last_triggered.get(cd_key, 0.0)
 
-        if sender_id_str in self._in_flight_users:
+        if cd_key in self._in_flight_users:
             return
 
         if now - last_time < cd:
             return
 
-        self._in_flight_users.add(sender_id_str)
-        self._user_last_triggered[sender_id_str] = now
+        self._in_flight_users.add(cd_key)
+        self._user_last_triggered[cd_key] = now
 
         try:
             target_id, target_name, is_self = self._resolve_target(event)
             if not target_id:
-                self._in_flight_users.discard(sender_id_str)
+                self._in_flight_users.discard(cd_key)
                 return
 
             batch_id = ""
+            is_late_duplicate = False
             self_name = ""
             if coord_ctx is not None:
                 self_name = await self._get_self_display_name(event)
@@ -1196,17 +1205,28 @@ class QQLikePlugin(Star):
                         "bot_id": coord_ctx["self_id"],
                         "bot_name": self_name,
                         "expected_count": coord_ctx["expected_count"],
-                        "join_window_ms": int(self._cfg("coord_join_window_ms", 600)),
+                        "join_window_ms": int(self._cfg("coord_join_window_ms", 1500)),
                     },
                     timeout_s=2.0,
                 )
                 if join_resp and join_resp.get("ok"):
-                    batch_id = str(join_resp.get("batch_id") or "")
+                    if join_resp.get("late_duplicate"):
+                        is_late_duplicate = True
+                    else:
+                        batch_id = str(join_resp.get("batch_id") or "")
 
             actual_likes, max_likes, status, err_detail = await self._execute_send_like(
                 event,
                 target_id,
             )
+
+            if is_late_duplicate:
+                logger.info(
+                    f"[LLM_like] late_duplicate silent like completed for {target_name}({target_id}): "
+                    f"actual={actual_likes}, status={status}"
+                )
+                self._in_flight_users.discard(cd_key)
+                return
 
             reply_text = ""
             if batch_id and coord_ctx is not None:
@@ -1228,7 +1248,7 @@ class QQLikePlugin(Star):
                 )
                 if fin_resp and fin_resp.get("ok"):
                     if not fin_resp.get("is_leader"):
-                        self._in_flight_users.discard(sender_id_str)
+                        self._in_flight_users.discard(cd_key)
                         return
                     results = fin_resp.get("results") or []
                     summary_text = self._format_merged_like_summary(results, target_name, is_self)
@@ -1250,7 +1270,7 @@ class QQLikePlugin(Star):
 
             group_id = event.get_group_id()
             at_sender = bool(self._cfg("at_sender", False))
-            self._in_flight_users.discard(sender_id_str)
+            self._in_flight_users.discard(cd_key)
             if not reply_text:
                 return
 
@@ -1262,7 +1282,7 @@ class QQLikePlugin(Star):
         except Exception as exc:
             logger.exception(f"[LLM_like] 处理点赞流程发生异常: {exc}")
         finally:
-            self._in_flight_users.discard(sender_id_str)
+            self._in_flight_users.discard(cd_key)
 
     # ─── Autonomous Decision Flow (LLM Considers Whether to Like) ──────
     async def _handle_autonomous_flow(
@@ -1277,18 +1297,19 @@ class QQLikePlugin(Star):
         if not sender_id_str:
             return
 
+        cd_key = self._cooldown_key(event, sender_id_str)
         now = time.time()
         cd = max(1, int(self._cfg("cooldown_seconds", 10)))
-        last_time = self._user_last_triggered.get(sender_id_str, 0.0)
+        last_time = self._user_last_triggered.get(cd_key, 0.0)
 
-        if sender_id_str in self._in_flight_users:
+        if cd_key in self._in_flight_users:
             return
 
         if now - last_time < cd:
             return
 
-        self._in_flight_users.add(sender_id_str)
-        self._user_last_triggered[sender_id_str] = now
+        self._in_flight_users.add(cd_key)
+        self._user_last_triggered[cd_key] = now
         umo = str(getattr(event, "unified_msg_origin", None) or "default")
         challenge_key = (umo, sender_id_str)
 
@@ -1301,6 +1322,7 @@ class QQLikePlugin(Star):
                 target_id, target_name, is_self = self._resolve_target(event)
 
             batch_id = ""
+            is_late_duplicate = False
             self_name = ""
             if coord_ctx is not None:
                 self_name = await self._get_self_display_name(event)
@@ -1313,12 +1335,15 @@ class QQLikePlugin(Star):
                         "bot_id": coord_ctx["self_id"],
                         "bot_name": self_name,
                         "expected_count": coord_ctx["expected_count"],
-                        "join_window_ms": int(self._cfg("coord_join_window_ms", 600)),
+                        "join_window_ms": int(self._cfg("coord_join_window_ms", 1500)),
                     },
                     timeout_s=2.0,
                 )
                 if join_resp and join_resp.get("ok"):
-                    batch_id = str(join_resp.get("batch_id") or "")
+                    if join_resp.get("late_duplicate"):
+                        is_late_duplicate = True
+                    else:
+                        batch_id = str(join_resp.get("batch_id") or "")
 
             raw_text = str(event.get_message_str() or "").strip()
             sender_name = str(event.get_sender_name() or "").strip() or "你"
@@ -1332,7 +1357,7 @@ class QQLikePlugin(Star):
                 challenge_ctx=challenge_ctx,
             )
             if not should_like and not raw_reply_text and not batch_id:
-                self._in_flight_users.discard(sender_id_str)
+                self._in_flight_users.discard(cd_key)
                 return
 
             actual_likes = 0
@@ -1361,7 +1386,15 @@ class QQLikePlugin(Star):
                     "target_name": target_name,
                     "is_self": is_self,
                 }
-                self._user_last_triggered[sender_id_str] = max(0.0, now - cd + 2.0)
+                self._user_last_triggered[cd_key] = max(0.0, now - cd + 2.0)
+
+            if is_late_duplicate:
+                logger.info(
+                    f"[LLM_like] late_duplicate silent autonomous flow completed for {target_name}({target_id}): "
+                    f"liked={bool(should_like and target_id)}, actual={actual_likes}, status={status}"
+                )
+                self._in_flight_users.discard(cd_key)
+                return
 
             reply_text = ""
             if batch_id and coord_ctx is not None:
@@ -1383,7 +1416,7 @@ class QQLikePlugin(Star):
                 )
                 if fin_resp and fin_resp.get("ok"):
                     if not fin_resp.get("is_leader"):
-                        self._in_flight_users.discard(sender_id_str)
+                        self._in_flight_users.discard(cd_key)
                         return
                     results = fin_resp.get("results") or []
                     summary_text = self._format_merged_like_summary(results, target_name, is_self)
@@ -1411,7 +1444,7 @@ class QQLikePlugin(Star):
 
             group_id = event.get_group_id()
             at_sender = bool(self._cfg("at_sender", False))
-            self._in_flight_users.discard(sender_id_str)
+            self._in_flight_users.discard(cd_key)
             if not reply_text:
                 return
 
@@ -1423,7 +1456,7 @@ class QQLikePlugin(Star):
         except Exception as exc:
             logger.exception(f"[LLM_like] 自主点赞流程发生异常: {exc}")
         finally:
-            self._in_flight_users.discard(sender_id_str)
+            self._in_flight_users.discard(cd_key)
 
     # ─── Commands ("赞我"免@固定同意，@Bot 要赞看Bot心情) ────────────────
     @filter.command("赞我", alias={"like", "点赞", "赞", "点名片赞", "名片赞", "给我点赞", "求赞", "主页赞", "主页点赞"})
