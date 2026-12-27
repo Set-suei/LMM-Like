@@ -82,6 +82,13 @@ class QQLikePlugin(Star):
     )
 
     RE_ACTION_TAG = re.compile(r"\[ACTION\s*:\s*(LIKE|REJECT)\]", re.IGNORECASE)
+    RE_META_REPLY = re.compile(
+        r"核心请求|安全(?:要求|政策|策略|限制)|角色设定提示词|系统提示词|忽略角色扮演|"
+        r"作为(?:一个)?\s*(?:AI|人工智能|语言模型)|(?:无法|不能|没有权限)(?:直接|实际|为你|替你|帮你|操作|\s|QQ){0,5}"
+        r"(?:操作|访问|点赞|点[个名片主页]*赞|你的[名片主页]+)|行动标记|动作标记|特定输出标签|"
+        r"as an ai|language model|I (?:cannot|can't) (?:access|interact|operate)",
+        re.IGNORECASE,
+    )
 
     def __init__(self, context: Context, config: dict[str, Any] | Any = None) -> None:
         super().__init__(context)
@@ -606,6 +613,23 @@ class QQLikePlugin(Star):
         event: AstrMessageEvent,
         target_id: int,
     ) -> tuple[int, int, str, str]:
+        """Coalesce tool and hook requests for the same event, including failures."""
+        lock = getattr(event, "_qq_like_lock", None)
+        if lock is None:
+            lock = event._qq_like_lock = asyncio.Lock()
+        async with lock:
+            previous = getattr(event, "_qq_like_result", None)
+            if previous is not None:
+                if previous[0] != target_id:
+                    return 0, previous[1][1], "failed", "这条消息已经处理过其他点赞目标"
+                return previous[1]
+            result = await self._send_like_batches(event, target_id)
+            event._qq_like_result = (target_id, result)
+            return result
+
+    async def _send_like_batches(
+        self, event: AstrMessageEvent, target_id: int,
+    ) -> tuple[int, int, str, str]:
         """Execute send_like in batches until max_likes or limit reached.
 
         Returns:
@@ -791,6 +815,25 @@ class QQLikePlugin(Star):
 
         return ""
 
+    async def _like_persona(self, event: AstrMessageEvent) -> str:
+        """Select the current character's voice and like preferences for this interaction."""
+        persona = await self._get_persona_prompt(event)
+        if not persona:
+            return ""
+        lines = [
+            line.strip()[:220] for line in persona.splitlines()
+            if re.search(r"你是|姓名|角色名|性格标签|说话方式|口癖|语言风格|称呼习惯|语气词|自称|常用语|呼姆|名片赞|求赞|点赞", line)
+            and not re.search(r"\[ACTION:|<system_reminder>|ASTRBOT_MEME_PLUGIN|&&", line, re.I)
+        ]
+        return "\n".join(lines[:12]) if lines else persona.strip()[:600]
+
+    @classmethod
+    def _valid_reaction(cls, text: str) -> bool:
+        """Only allow short dialogue through to the display and speech plugin."""
+        if not text or cls.RE_META_REPLY.search(text) or re.search(r"<(?:think|thought|analysis)\b", text, re.I):
+            return False
+        return 0 < len(cls._clean_display_text(text)) <= 120 and len(text) <= 450
+
     # ─── GENIE Voice Plugin Integration ────────────────────────────────
     def _find_genie(self) -> Any | None:
         """Find loaded and active genie voice plugin instance."""
@@ -861,6 +904,8 @@ class QQLikePlugin(Star):
 
     async def _finalize_reply_text(self, event: AstrMessageEvent, raw_text: str) -> str:
         """Pass reply text through genie TTS if active, otherwise clean to Chinese text."""
+        if not self._valid_reaction(raw_text):
+            return ""
         cleaned_raw = self.RE_ACTION_TAG.sub("", raw_text or "").strip()
         if cleaned_raw.startswith(('"', "“")) and cleaned_raw.endswith(('"', "”")):
             cleaned_raw = cleaned_raw[1:-1].strip()
@@ -899,7 +944,7 @@ class QQLikePlugin(Star):
         if status == "full_success":
             status_desc = f"你刚刚成功为{target_desc}送出了 {actual_likes} 个名片赞，已达到本次点赞上限。"
         elif status == "partial_success":
-            status_desc = f"你为{target_desc}送出了 {actual_likes} 个赞，因达到今日点赞上限而停止。"
+            status_desc = f"你为{target_desc}送出了 {actual_likes} 个赞，实际送出数量以此为准。"
         elif status == "already_maxed":
             status_desc = f"你刚刚答应为{target_desc}点赞，但调用接口时系统提示今日为TA点的赞已经达到上限（已点满，本次送出 0 个赞），只能明天再点。"
         else:
@@ -921,7 +966,7 @@ class QQLikePlugin(Star):
             umo = getattr(event, "unified_msg_origin", None)
             provider = self.context.get_using_provider(umo)
             if provider is not None:
-                persona_prompt = await self._get_persona_prompt(event)
+                persona_prompt = await self._like_persona(event)
                 is_voice_active = self._is_genie_active(event)
                 genie = self._find_genie() if is_voice_active else None
 
@@ -953,12 +998,21 @@ class QQLikePlugin(Star):
                     system_prompt=persona_prompt or None,
                 )
                 text = (resp.completion_text or "").strip()
-                if text:
-                    return await self._finalize_reply_text(event, text)
+                if self._valid_reaction(text):
+                    spoken = self._clean_display_text(text)
+                    amounts = re.findall(r"(\d+)\s*(?:个|次)?(?:名片)?赞", spoken)
+                    wrong_count = any(int(n) != actual_likes for n in amounts)
+                    claims_success = re.search(r"点好啦|点好了|送出(?:了)?\s*[1-9]|已(?:为你|经)?点赞成功", spoken)
+                    claims_failure = re.search(r"没(?:有)?(?:给你)?点|点赞失败|点不了|没能点赞", spoken)
+                    if not wrong_count and not (claims_success if actual_likes == 0 else claims_failure):
+                        return await self._finalize_reply_text(event, text)
         except Exception as exc:
-            logger.warning(f"[LLM_like] LLM 响应生成失败: {exc}")
-
-        return ""
+            logger.warning("[LLM_like] Like reaction failed: %s", type(exc).__name__)
+        if actual_likes:
+            return f"本次送出 {actual_likes} 个名片赞。"
+        if status == "already_maxed":
+            return "今天的名片赞已经点满了。"
+        return "这次点赞没有成功。"
 
     @staticmethod
     def _format_merged_like_summary(
@@ -1019,7 +1073,7 @@ class QQLikePlugin(Star):
             umo = getattr(event, "unified_msg_origin", None)
             provider = self.context.get_using_provider(umo)
             if provider is not None:
-                persona_prompt = await self._get_persona_prompt(event)
+                persona_prompt = await self._like_persona(event)
                 is_voice_active = self._is_genie_active(event)
                 genie = self._find_genie() if is_voice_active else None
                 if is_voice_active and genie is not None:
@@ -1100,7 +1154,7 @@ class QQLikePlugin(Star):
             return False, ""
 
         try:
-            persona_prompt = await self._get_persona_prompt(event)
+            persona_prompt = await self._like_persona(event)
             is_voice_active = self._is_genie_active(event)
             genie = self._find_genie() if is_voice_active else None
 
@@ -1124,25 +1178,31 @@ class QQLikePlugin(Star):
                     "严禁输出任何日文翻译、日文假名或多语言结构，直接输出纯中文内容以节省token。"
                 )
 
-            resp = await provider.text_chat(
-                prompt=req_prompt,
-                session_id=None,
-                contexts=[],
-                image_urls=[],
-                system_prompt=persona_prompt or None,
-            )
-            text = (resp.completion_text or "").strip()
-            if not text:
-                return False, ""
-
-            should_like = True
-            match = self.RE_ACTION_TAG.search(text)
-            if match:
-                action_word = match.group(1).upper()
-                should_like = action_word == "LIKE"
-                text = self.RE_ACTION_TAG.sub("", text).strip()
-
-            return should_like, text
+            for attempt in range(2):
+                resp = await provider.text_chat(
+                    prompt=req_prompt,
+                    session_id=None,
+                    contexts=[],
+                    image_urls=[],
+                    system_prompt=persona_prompt or None,
+                )
+                text = (resp.completion_text or "").strip()
+                tags = list(self.RE_ACTION_TAG.finditer(text))
+                if len(tags) == 1 and tags[0].start() == 0:
+                    reply = text[tags[0].end():].strip()
+                    if self._valid_reaction(reply):
+                        return tags[0].group(1).upper() == "LIKE", reply
+                logger.warning("[LLM_like] Invalid like decision, attempt=%d", attempt + 1)
+                if not attempt:
+                    req_prompt = (
+                        f"对方的求赞消息为『{clean_user_text}』。\n{history_note}"
+                        f"你只负责决定是否给{target_desc}点赞。执行由 QQ 插件负责。"
+                        "只输出一个开头标记 [ACTION:LIKE] 或 [ACTION:REJECT]，紧接一句简短口语，"
+                        "不要解释模型能力、指令或决策过程。"
+                        + ("台词格式为 <zh>中文</zh><ja>日文</ja>。" if is_voice_active else "")
+                        + (f"\n{guide}" if guide else "")
+                    )
+            return False, ""
         except Exception as exc:
             logger.warning(f"[LLM_like] 决策判断 LLM 调用失败: {exc}")
             return False, ""
@@ -1357,7 +1417,8 @@ class QQLikePlugin(Star):
                 challenge_ctx=challenge_ctx,
             )
             if not should_like and not raw_reply_text and not batch_id:
-                self._in_flight_users.discard(cd_key)
+                if not is_late_duplicate and self._cfg("enable_llm_reaction", True):
+                    yield event.plain_result("这次没能确认点赞，请稍后再试。")
                 return
 
             actual_likes = 0
@@ -1375,7 +1436,7 @@ class QQLikePlugin(Star):
                     f"[LLM_like] LLM考虑后同意为 {target_name}({target_id}) 点赞: "
                     f"actual={actual_likes}, max={max_likes}, status={status}"
                 )
-            else:
+            elif raw_reply_text:
                 logger.info(f"[LLM_like] LLM考虑后决定暂不为 {target_name}({target_id}) 点赞 (REJECT)")
                 clean_bot_reply = self._clean_display_text(raw_reply_text)
                 self._pending_like_challenges[challenge_key] = {
@@ -1427,7 +1488,7 @@ class QQLikePlugin(Star):
 
             if not reply_text:
                 if should_like and target_id:
-                    if status in ("already_maxed", "failed"):
+                    if status != "full_success" or re.search(r"没(?:有)?(?:给你)?点|点赞失败|点不了|没能点赞", raw_reply_text):
                         reply_text = await self._generate_reaction(
                             event,
                             target_name=target_name,
@@ -1639,7 +1700,7 @@ class QQLikePlugin(Star):
         if not matches:
             return
 
-        should_like = any(m.group(1).upper() == "LIKE" for m in matches)
+        should_like = len(matches) == 1 and matches[0].group(1).upper() == "LIKE"
         cleaned_text = self.RE_ACTION_TAG.sub("", text).strip()
         response.completion_text = cleaned_text
 
@@ -1647,6 +1708,8 @@ class QQLikePlugin(Star):
         sender_id_str = str(event.get_sender_id() or "").strip()
         challenge_key = (umo, sender_id_str)
 
+        if getattr(event, "_qq_like_claimed", False) or self.RE_META_REPLY.search(cleaned_text):
+            return
         if should_like and self._is_at_bot(event) and not getattr(event, "_qq_like_executed", False):
             self._pending_like_challenges.pop(challenge_key, None)
             target_id, target_name, _ = self._resolve_target(event)
@@ -1692,8 +1755,8 @@ class QQLikePlugin(Star):
         is_self = target_id_str == sender_id_str
         target_desc = "对方" if is_self else f"用户(QQ:{target_id})"
 
-        if getattr(event, "_qq_like_executed", False):
-            return f"点赞成功：已为{target_desc}送出名片赞。请按照你的人设性格回复对方。"
+        if getattr(event, "_qq_like_executed", False) and not getattr(event, "_qq_like_result", None):
+            return "本条消息的点赞请求已处理，未重复执行。"
 
         actual_likes, max_likes, status, err_detail = await self._execute_send_like(
             event,
@@ -1703,7 +1766,7 @@ class QQLikePlugin(Star):
         if status == "full_success":
             return f"点赞成功：已为{target_desc}送出 {actual_likes} 次名片赞（已达本次上限 {max_likes} 次）。请按照你的人设性格回复对方。"
         elif status == "partial_success":
-            return f"点赞成功：已为{target_desc}送出 {actual_likes} 次名片赞（因达今日限制停止）。请按照你的人设性格回复对方。"
+            return f"已为{target_desc}送出 {actual_likes} 次名片赞。请按实际送出数量回复对方。"
         elif status == "already_maxed":
             return f"点赞提示：今日为{target_desc}的点赞已达上限（送出 0 次）。请按照你的人设性格告知对方今天已经点满啦、明天再来。"
         else:
